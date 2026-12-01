@@ -70,18 +70,38 @@ def build_kanban_policy(connection, params, config):
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
 
 
+def _load_kanban_config(profile_home):
+    """Snapshot the profile while the local routing rotation is idle."""
+    from hermes_constants import get_default_hermes_root
+    from gateway.run import _load_gateway_config
+    root = get_default_hermes_root(home=profile_home)
+    lock_path = root / '.rotate-routing.lock'
+    journal = root / '.rotate-routing.journal.json'
+    if not lock_path.exists():
+        config = _load_gateway_config()
+        # A first rotation can create the lock during the config read.
+        if not lock_path.exists():
+            if journal.exists():
+                raise RuntimeStoreError('kanban_routing_recovery_pending')
+            return config
+    import fcntl
+    with lock_path.open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        if journal.exists():
+            raise RuntimeStoreError('kanban_routing_recovery_pending')
+        return _load_gateway_config()
+
+
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise RuntimeStoreError('permission_denied')
-    from gateway.run import _load_gateway_config
     from gateway.session_local import create_local_session
     from gateway.session_contract import Submission
     from gateway.session_local_recovery import local_identity
     from hermes_state_local import local_receipt
     from gateway.session_policy import restore_policy
     authority = connection.authority
-    # Resolved off-loop up front: no await separates the saved-claim check from session
-    # creation. The Kanban claim check and its marker share one off-loop transaction; a
+    # The Kanban claim check and its marker share one off-loop transaction; a
     # concurrent retry of the same attempt meets that marker (same session) or a stale claim.
     owner_db = str(await asyncio.to_thread(Path(authority.db.db_path).resolve))
     # The dispatcher attempt is the durable request identity, including after the
@@ -89,6 +109,10 @@ async def run_task(connection, params):
     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
     sid = local_identity(authority.profile_id, connection.actor.subject, request_id)
     saved = local_receipt(authority.db, sid) if authority.db.get_session(sid) is not None else None
+    if not saved:
+        config = await asyncio.to_thread(_load_kanban_config, authority.profile_id)
+        # Another request may have created the session while the config was read.
+        saved = local_receipt(authority.db, sid) if authority.db.get_session(sid) is not None else None
     if saved:
         policy = restore_policy(saved['policy'])
         context = json.loads(policy.kanban_json or '{}')
@@ -98,7 +122,7 @@ async def run_task(connection, params):
         from gateway.session_local_recovery import restore_local_session
         ref = restore_local_session(authority, sid)
     else:
-        policy, private = build_kanban_policy(connection, params, _load_gateway_config())
+        policy, private = build_kanban_policy(connection, params, config)
         ref = create_local_session(authority, connection.actor, {'request_id': request_id},
                                    trusted_policy=policy, trusted_secrets=private)
     from hermes_cli.kanban_db_connect import connect_closing

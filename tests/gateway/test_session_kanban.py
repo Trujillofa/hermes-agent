@@ -6,6 +6,42 @@ from types import SimpleNamespace
 import pytest
 
 
+def test_kanban_config_waits_for_rotation_and_refuses_pending_recovery(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    import threading
+
+    fcntl = pytest.importorskip('fcntl')
+    from gateway.session_kanban import _load_kanban_config
+    from hermes_state_runtime import RuntimeStoreError
+
+    lock_path = tmp_path / '.rotate-routing.lock'
+    journal = tmp_path / '.rotate-routing.journal.json'
+    monkeypatch.setattr('hermes_constants.get_default_hermes_root', lambda **_: tmp_path)
+    read = threading.Event()
+
+    def load_config():
+        read.set()
+        return {'model': {'default': 'committed'}}
+
+    monkeypatch.setattr('gateway.run._load_gateway_config', load_config)
+    with ThreadPoolExecutor(max_workers=1) as pool, lock_path.open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        journal.touch()
+        future = pool.submit(_load_kanban_config, tmp_path)
+        with pytest.raises(TimeoutError):
+            future.result(timeout=0.05)
+        assert not read.is_set()
+        journal.unlink()
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        assert future.result(timeout=2) == {'model': {'default': 'committed'}}
+
+    read.clear()
+    journal.touch()
+    with pytest.raises(RuntimeStoreError, match='kanban_routing_recovery_pending'):
+        _load_kanban_config(tmp_path)
+    assert not read.is_set()
+
+
 def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
