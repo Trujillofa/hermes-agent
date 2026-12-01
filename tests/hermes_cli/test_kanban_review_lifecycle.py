@@ -80,6 +80,37 @@ def _last_run(conn, tid):
 # ---------------------------------------------------------------------------
 
 
+def test_named_board_default_routes_first_review_and_rejects_self_review(kanban_home, monkeypatch):
+    kb.create_board("depotru")
+    board_path = kb.board_metadata_path("depotru")
+    meta = json.loads(board_path.read_text(encoding="utf-8"))
+    meta["default_reviewer"] = "depotru-review"
+    board_path.write_text(json.dumps(meta), encoding="utf-8")
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda name: name == "depotru-review")
+
+    with kbc.connect(board="depotru") as conn:
+        tid = kb.create_task(conn, title="Independent review", assignee="depotru")
+        run = kb.claim_task(conn, tid)
+        assert run is not None
+        ok, reason = kb.request_review(
+            conn, tid, reviewer="depotru", expected_run_id=run.current_run_id, with_reason=True,
+        )
+        assert not ok and "requires a reviewer other than" in reason
+        assert kb.get_task(conn, tid).status == "running"
+        assert kb.request_review(conn, tid, expected_run_id=run.current_run_id)
+        assert kb.get_task(conn, tid).assignee == "depotru-review"
+        event, = _events(conn, tid, kind="review_requested")
+        assert event[1]["reviewer"] == "depotru-review"
+        assert event[1]["implementer"] == "depotru"
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Other board", assignee="depotru")
+        run = kb.claim_task(conn, tid)
+        assert run is not None
+        assert kb.request_review(conn, tid, expected_run_id=run.current_run_id)
+        assert kb.get_task(conn, tid).assignee == "depotru"
+
+
 def test_request_review_transitions_running_to_review(kanban_home: Path) -> None:
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="impl a feature", assignee="worker")

@@ -3256,6 +3256,14 @@ def redact_review_value(value: Any) -> Any:
     return value
 
 
+def _board_default_reviewer(conn: sqlite3.Connection) -> Optional[str]:
+    """Read review policy for the board owning this connection."""
+    path = Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve()
+    if path.name != "kanban.db" or path.parent.parent != boards_root().resolve():
+        return None
+    return _nonblank_str(read_board_metadata(path.parent.name).get("default_reviewer"))
+
+
 def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
@@ -3265,7 +3273,9 @@ def request_review(
 
     Implementer and reviewer are recorded on the event so requested changes
     route back to the right profile; ``reviewer`` reassigns the task, and on
-    re-review defaults to the latest ``changes_requested`` provenance. A live
+    re-review defaults to the latest ``changes_requested`` provenance. Named
+    boards may set ``default_reviewer`` for first handoffs and require that the
+    reviewer differ from the implementer. A live
     claim is only cleared with proof of ownership (``expected_run_id``) or
     ``force=True``. Returns ``bool``, or ``(ok, reason)`` with ``with_reason``.
 
@@ -3284,6 +3294,7 @@ def request_review(
 
     summary = redact_review_value(summary)
     metadata = redact_review_value(metadata)
+    default_reviewer = _board_default_reviewer(conn)
     # Declared (metadata["artifacts"]) and prose-referenced files
     # must be durable BEFORE anything can clean the scratch workspace up: for a
     # review-bound card the reviewer's completion is the cleanup trigger.
@@ -3319,6 +3330,12 @@ def request_review(
                         "latest changes_requested event is missing or "
                         "malformed); pass reviewer= explicitly",
                     )
+                if reviewer is None and default_reviewer:
+                    from hermes_cli.profiles import profile_exists
+
+                    if not profile_exists(default_reviewer):
+                        return _ret(False, f"configured reviewer profile {default_reviewer!r} is not installed")
+                    reviewer = default_reviewer
             reviewer = _canonical_assignee(reviewer)
             # The actor is the run that did the work. ``assignee`` is the actor
             # only while a worker holds the card; on a never-claimed card it is
@@ -3337,6 +3354,9 @@ def request_review(
                 implementer = arow["profile"] if arow else None
             if implementer is None and trow["assignee"] != reviewer:
                 implementer = trow["assignee"]
+            if default_reviewer and implementer and implementer == reviewer:
+                return _ret(False, f"this board requires a reviewer other than {implementer!r}; "
+                            f"the configured default is {default_reviewer!r}")
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[Any, ...] = (
